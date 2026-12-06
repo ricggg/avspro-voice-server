@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# RunPod start command for the AVSPro voice server (any RunPod PyTorch 2.x + CUDA 12 template).
+# RunPod start command for the AVSPro voice server (RunPod's official PyTorch template, CUDA 12.x).
 # Installs once into /workspace (the persistent volume), then starts the server on port 8000.
 # Pod environment: VOICE_SERVER_SECRET (required, same value as the site's), optional VC_* settings (engine.py).
 set -euo pipefail
-cd /workspace
+export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore PYTHONUNBUFFERED=1
+# Seed-VC (written for torch 2.4) loads its published checkpoints with plain torch.load; torch >= 2.6 defaults to
+# weights_only=True, which can refuse them. Same behaviour as the torch Seed-VC was built for.
+export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
+mkdir -p /workspace && cd /workspace
 
 SEEDVC_COMMIT=51383efd921027683c89e5348211d93ff12ac2a8
 export HF_HOME=/workspace/hf
@@ -21,11 +25,11 @@ else
 fi
 
 if [ ! -f /workspace/.vc-deps-ok ]; then
-  # Seed-VC's requirements without torch (keep the image's CUDA build) and without its desktop GUI / Windows extras.
-  grep -viE '^(--|torch|torchvision|torchaudio|gradio|freesimplegui|sounddevice|pyaudio|triton|onnxruntime-gpu|jiwer|modelscope|funasr)' \
-    seed-vc/requirements.txt > /tmp/seedvc-req.txt
-  pip install --no-cache-dir -r /tmp/seedvc-req.txt
+  # Only what Seed-VC's real-time model imports (its full requirements.txt also pins a torch build, the desktop GUI and
+  # web-app packages that do not install on newer images). torch/torchaudio come from the image.
+  pip install --no-cache-dir "numpy<2" "transformers==4.46.3" "huggingface-hub>=0.28.1,<1" "munch==4.0.0" "einops==0.8.0"     "descript-audio-codec==1.0.0" "librosa==0.10.2" scipy "hydra-core==1.3.2" pyyaml python-dotenv soundfile tqdm matplotlib
   pip install --no-cache-dir -r avspro-voice-server/requirements.txt
+  python -c "import torch, torchaudio; print('[start] torch', torch.__version__, 'cuda', torch.cuda.is_available())"
   touch /workspace/.vc-deps-ok
 fi
 

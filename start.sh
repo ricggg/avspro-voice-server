@@ -3,7 +3,7 @@
 # Installs once into /workspace (the persistent volume), then starts the server on port 8000.
 # Pod environment: VOICE_SERVER_SECRET (required, same value as the site's), optional VC_* settings (engine.py).
 set -euo pipefail
-export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore PYTHONUNBUFFERED=1
+export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore PYTHONUNBUFFERED=1 TQDM_DISABLE=1
 # Seed-VC (written for torch 2.4) loads its published checkpoints with plain torch.load; torch >= 2.6 defaults to
 # weights_only=True, which can refuse them. Same behaviour as the torch Seed-VC was built for.
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1

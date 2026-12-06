@@ -24,7 +24,9 @@ import io
 import json
 import os
 import struct
+import subprocess
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -47,8 +49,13 @@ app = FastAPI(title="AVSPro voice server", docs_url=None, redoc_url=None)
 engine: Engine | None = None
 gpu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")
 active = 0
+user_streams: dict[str, int] = {}  # user id -> open streams (a block renewal briefly overlaps the old stream)
 used_nonces: dict[str, float] = {}
 stats = {"started_at": time.time(), "streams_total": 0, "blocks": 0, "dropped": 0, "last_infer_ms": 0.0}
+# Idle self-stop (RunPod): with no stream for this long the pod stops itself, so an idle GPU costs nothing. The site starts
+# it again when someone turns the voice changer on. 0 disables it (for a pod you run by hand).
+IDLE_STOP_S = int(os.environ.get("VC_IDLE_STOP_S", "300"))
+last_activity = time.time()
 GPU_BUDGET = 0.85  # share of each block's real time the GPU may spend; the rest is headroom for jitter
 infer_ema_ms: float | None = None  # average GPU time of a speech block (silent blocks are skipped on the GPU)
 
@@ -107,7 +114,50 @@ async def _load():
     engine = await loop.run_in_executor(gpu, lambda: Engine(Settings()))
     global infer_ema_ms
     infer_ema_ms = getattr(engine, "warm_infer_ms", None) or None
+    asyncio.create_task(_idle_watch())
     print(f"[server] model ready: sr={engine.sr} block={engine.block_frame} gpu_ms={infer_ema_ms} capacity={capacity()}", flush=True)
+
+
+def _touch():
+    global last_activity
+    last_activity = time.time()
+
+
+def _stop_this_pod() -> bool:
+    """Stop this RunPod pod with its own pod-scoped key (RUNPOD_API_KEY / RUNPOD_POD_ID are set by RunPod in every pod)."""
+    pod, key = os.environ.get("RUNPOD_POD_ID"), os.environ.get("RUNPOD_API_KEY")
+    if not pod:
+        return False
+    if key:
+        try:
+            req = urllib.request.Request(
+                f"https://api.runpod.io/v2/pods/{pod}/action",
+                data=json.dumps({"action": "stop"}).encode(),
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20) as res:
+                if 200 <= res.status < 300:
+                    return True
+        except Exception as exc:
+            print(f"[server] idle stop via API failed: {exc!r}", flush=True)
+    try:  # fallback: runpodctl, preinstalled in RunPod pods
+        return subprocess.run(["runpodctl", "pod", "stop", pod], timeout=30).returncode == 0
+    except Exception as exc:
+        print(f"[server] idle stop via runpodctl failed: {exc!r}", flush=True)
+        return False
+
+
+async def _idle_watch():
+    if IDLE_STOP_S <= 0 or not os.environ.get("RUNPOD_POD_ID"):
+        return
+    while True:
+        await asyncio.sleep(30)
+        if active == 0 and time.time() - last_activity >= IDLE_STOP_S:
+            print(f"[server] idle for {IDLE_STOP_S}s: stopping this pod", flush=True)
+            if await asyncio.get_running_loop().run_in_executor(None, _stop_this_pod):
+                return
+            _touch()  # failed: try again after another idle period (the site's cron also stops idle pods)
 
 
 @app.get("/health")
@@ -124,6 +174,10 @@ async def health():
             "last_infer_ms": round(stats["last_infer_ms"], 1),
             "avg_infer_ms": round(infer_ema_ms or 0.0, 1),
             "dropped_blocks": stats["dropped"],
+            # Anonymous ids of users streaming here, so the site sends a user's next voice block to the same pod.
+            "users": [hashlib.sha256(u.encode()).hexdigest()[:16] for u in user_streams],
+            "idle_s": 0 if active else int(time.time() - last_activity),
+            "idle_stop_s": IDLE_STOP_S,
             "uptime_s": int(time.time() - stats["started_at"]),
         },
         headers={"Cache-Control": "no-store"},
@@ -141,11 +195,18 @@ async def ws_endpoint(ws: WebSocket):
     if engine is None:
         await ws.close(code=1013, reason="model is loading")
         return
-    if active >= capacity():
+    user = str(claims.get("u", ""))
+    # A user who is already streaming here may open one overlapping stream: the next voice block connects before the
+    # old one is closed. Anyone else waits for a free slot.
+    renewing = bool(user) and user_streams.get(user, 0) == 1
+    if active >= capacity() and not renewing:
         await ws.close(code=1013, reason="voice server is full")
         return
     active += 1
+    if user:
+        user_streams[user] = user_streams.get(user, 0) + 1
     stats["streams_total"] += 1
+    _touch()
     loop = asyncio.get_running_loop()
     try:
         # 2. handshake: one binary frame [len][wav]
@@ -216,3 +277,10 @@ async def ws_endpoint(ws: WebSocket):
             pass
     finally:
         active -= 1
+        if user:
+            left = user_streams.get(user, 1) - 1
+            if left > 0:
+                user_streams[user] = left
+            else:
+                user_streams.pop(user, None)
+        _touch()

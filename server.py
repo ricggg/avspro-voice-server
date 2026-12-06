@@ -54,7 +54,7 @@ used_nonces: dict[str, float] = {}
 stats = {"started_at": time.time(), "streams_total": 0, "blocks": 0, "dropped": 0, "last_infer_ms": 0.0}
 # Idle self-stop (RunPod): with no stream for this long the pod stops itself, so an idle GPU costs nothing. The site starts
 # it again when someone turns the voice changer on. 0 disables it (for a pod you run by hand).
-IDLE_STOP_S = int(os.environ.get("VC_IDLE_STOP_S", "300"))
+IDLE_STOP_S = int(os.environ.get("VC_IDLE_STOP_S", "120"))
 last_activity = time.time()
 GPU_BUDGET = 0.85  # share of each block's real time the GPU may spend; the rest is headroom for jitter
 infer_ema_ms: float | None = None  # average GPU time of a speech block (silent blocks are skipped on the GPU)

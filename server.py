@@ -11,7 +11,9 @@
 # "d" is the block length the site recorded; the stream is closed after it (like a VectorClone block) and the browser
 # opens the next block on its own.
 #
-# Environment: VOICE_SERVER_SECRET (required), VC_MAX_STREAMS (default 3), plus the VC_* model settings in engine.py.
+# Environment: VOICE_SERVER_SECRET (required), VC_MAX_STREAMS (upper limit, default 3), plus the VC_* model settings in
+# engine.py. The real limit is measured: the server times its own GPU work and only offers as many slots as it can serve
+# in real time (see capacity()), so a slower GPU or heavier settings never make every voice break up.
 # Licence: GPL-3.0 (derived from Seed-VC). See LICENSE.
 
 import asyncio
@@ -47,6 +49,24 @@ gpu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")
 active = 0
 used_nonces: dict[str, float] = {}
 stats = {"started_at": time.time(), "streams_total": 0, "blocks": 0, "dropped": 0, "last_infer_ms": 0.0}
+GPU_BUDGET = 0.85  # share of each block's real time the GPU may spend; the rest is headroom for jitter
+infer_ema_ms: float | None = None  # average GPU time of a speech block (silent blocks are skipped on the GPU)
+
+
+def capacity() -> int:
+    """Streams this GPU can convert in real time at the current settings, capped by VC_MAX_STREAMS."""
+    if engine is None:
+        return 0
+    if not infer_ema_ms:
+        return MAX_STREAMS
+    block_ms = engine.block_frame / engine.sr * 1000
+    return max(1, min(MAX_STREAMS, int(GPU_BUDGET * block_ms // infer_ema_ms)))
+
+
+def _timed_process(stream, block):
+    t0 = time.perf_counter()
+    out = stream.process(block)
+    return out, (time.perf_counter() - t0) * 1000
 
 
 def _b64d(s: str) -> bytes:
@@ -85,20 +105,25 @@ async def _load():
         raise RuntimeError("VOICE_SERVER_SECRET is not set")
     loop = asyncio.get_running_loop()
     engine = await loop.run_in_executor(gpu, lambda: Engine(Settings()))
-    print(f"[server] model ready: sr={engine.sr} block={engine.block_frame} max_streams={MAX_STREAMS}", flush=True)
+    global infer_ema_ms
+    infer_ema_ms = getattr(engine, "warm_infer_ms", None) or None
+    print(f"[server] model ready: sr={engine.sr} block={engine.block_frame} gpu_ms={infer_ema_ms} capacity={capacity()}", flush=True)
 
 
 @app.get("/health")
 async def health():
     ready = engine is not None
+    cap = capacity()
     return JSONResponse(
         {
             "ok": ready,
             "active": active,
-            "capacity": MAX_STREAMS,
-            "free": max(0, MAX_STREAMS - active) if ready else 0,
+            "capacity": cap,
+            "free": max(0, cap - active) if ready else 0,
             "sample_rate": engine.sr if ready else None,
             "last_infer_ms": round(stats["last_infer_ms"], 1),
+            "avg_infer_ms": round(infer_ema_ms or 0.0, 1),
+            "dropped_blocks": stats["dropped"],
             "uptime_s": int(time.time() - stats["started_at"]),
         },
         headers={"Cache-Control": "no-store"},
@@ -116,7 +141,7 @@ async def ws_endpoint(ws: WebSocket):
     if engine is None:
         await ws.close(code=1013, reason="model is loading")
         return
-    if active >= MAX_STREAMS:
+    if active >= capacity():
         await ws.close(code=1013, reason="voice server is full")
         return
     active += 1
@@ -146,14 +171,16 @@ async def ws_endpoint(ws: WebSocket):
         queue: asyncio.Queue[np.ndarray] = asyncio.Queue()
 
         async def worker():
+            global infer_ema_ms
             while True:
                 block = await queue.get()
                 while queue.qsize() >= MAX_BACKLOG_BLOCKS:
                     block = queue.get_nowait()
                     stats["dropped"] += 1
-                t0 = time.perf_counter()
-                out = await loop.run_in_executor(gpu, stream.process, block)
-                stats["last_infer_ms"] = (time.perf_counter() - t0) * 1000
+                out, ms = await loop.run_in_executor(gpu, _timed_process, stream, block)
+                stats["last_infer_ms"] = ms
+                if ms > 20:  # a speech block (silence skips the model and takes ~2 ms)
+                    infer_ema_ms = ms if infer_ema_ms is None else 0.9 * infer_ema_ms + 0.1 * ms
                 stats["blocks"] += 1
                 pcm = (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
                 await ws.send_bytes(pcm)

@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import threading
+import time
 import types
 from dataclasses import dataclass
 
@@ -146,12 +147,24 @@ class Engine:
         return wave[-out_len - tail_len: -tail_len].float()
 
     def _warm_up(self):
-        """One silent block so the first real user does not pay for CUDA kernel compilation."""
+        """A few speech-like blocks: compiles the CUDA kernels before the first user, and measures the GPU time per block
+        (warm_infer_ms) so the server knows from the start how many streams this GPU can serve in real time."""
+        self.warm_infer_ms = None
         try:
             t = np.linspace(0, 1.5, int(1.5 * self.sr), dtype=np.float32)
             ref = self.prepare_reference(0.1 * np.sin(2 * np.pi * 220 * t), self.sr)
             stream = Stream(self, ref)
-            stream.process(np.zeros(self.block_frame, dtype=np.float32))
+            n = self.block_frame
+            tone = (0.2 * np.sin(2 * np.pi * 180 * np.arange(n) / self.sr)).astype(np.float32)
+            times = []
+            for _ in range(6):
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                stream.process(tone)
+                times.append((time.perf_counter() - t0) * 1000)
+            self.warm_infer_ms = float(np.median(times[2:]))  # the first runs include kernel compilation
+            print(f"[engine] warm-up done: {self.warm_infer_ms:.0f} ms per {n / self.sr * 1000:.0f} ms block", flush=True)
         except Exception as exc:  # warm-up must never stop the server from starting
             print(f"[engine] warm-up skipped: {exc}", flush=True)
 

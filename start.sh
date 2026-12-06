@@ -34,4 +34,4 @@ if [ ! -f /workspace/.vc-deps-ok ]; then
 fi
 
 cd avspro-voice-server
-exec python -m uvicorn server:app --host 0.0.0.0 --port 8000 --ws-ping-interval 20 --ws-ping-timeout 20 --no-access-log
+exec python -m uvicorn server:app --host 0.0.0.0 --port 8000 --ws-ping-interval 20 --ws-ping-timeout 20 --no-access-log --log-level warning

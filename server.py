@@ -70,8 +70,10 @@ def capacity() -> int:
     return max(1, min(MAX_STREAMS, int(GPU_BUDGET * block_ms // infer_ema_ms)))
 
 
-def _timed_process(stream, block):
+def _timed_process(stream, block, skipped):
     t0 = time.perf_counter()
+    for b in skipped:  # blocks dropped for being late still feed the model's context (cheap: no inference)
+        stream.skip(b)
     out = stream.process(block)
     return out, (time.perf_counter() - t0) * 1000
 
@@ -235,12 +237,14 @@ async def ws_endpoint(ws: WebSocket):
             global infer_ema_ms
             while True:
                 block = await queue.get()
+                skipped = []
                 while queue.qsize() >= MAX_BACKLOG_BLOCKS:
+                    skipped.append(block)
                     block = queue.get_nowait()
                     stats["dropped"] += 1
-                out, ms = await loop.run_in_executor(gpu, _timed_process, stream, block)
+                out, ms = await loop.run_in_executor(gpu, _timed_process, stream, block, skipped)
                 stats["last_infer_ms"] = ms
-                if ms > 20:  # a speech block (silence skips the model and takes ~2 ms)
+                if ms > 20 and not skipped:  # a speech block (silence skips the model and takes ~2 ms)
                     infer_ema_ms = ms if infer_ema_ms is None else 0.9 * infer_ema_ms + 0.1 * ms
                 stats["blocks"] += 1
                 pcm = (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()

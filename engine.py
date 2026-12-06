@@ -169,6 +169,17 @@ class Engine:
             print(f"[engine] warm-up skipped: {exc}", flush=True)
 
 
+def soft_limit(x: torch.Tensor, knee: float = 0.9) -> torch.Tensor:
+    """Peaks above `knee` are bent smoothly toward 1.0 (tanh) instead of being cut flat at 1.0. A flat cut (clamp) on a
+    loud syllable is heard as a crackle; this curve is continuous with the same slope at the knee, so it is not."""
+    a = x.abs()
+    over = a > knee
+    if not bool(over.any()):
+        return x
+    bent = knee + (1.0 - knee) * torch.tanh((a - knee) / (1.0 - knee))
+    return torch.where(over, torch.sign(x) * bent, x)
+
+
 class Stream:
     """One user's live conversion: rolling input buffers + SOLA crossfade state (audio_callback, per connection)."""
 
@@ -181,8 +192,8 @@ class Stream:
         self.sola_buffer = torch.zeros(engine.sola_buffer_frame, device=dev, dtype=torch.float32)
         self.quiet_blocks = 0
 
-    def process(self, block: np.ndarray) -> np.ndarray:
-        """block_frame float32 samples at engine.sr in -> block_frame converted samples out."""
+    def _push(self, block: np.ndarray) -> torch.Tensor:
+        """Appends one input block to the rolling buffers (the model's left context)."""
         e = self.e
         bf = e.block_frame
         x = torch.from_numpy(np.ascontiguousarray(block[:bf], dtype=np.float32)).to(e.device)
@@ -193,6 +204,21 @@ class Stream:
         self.input_wav_res[: -e.block_frame_16k] = self.input_wav_res[e.block_frame_16k:].clone()
         tail = self.input_wav[-bf - 2 * e.zc:]
         self.input_wav_res[-320 * (bf // e.zc + 1):] = torchaudio.functional.resample(tail, e.sr, 16000)[320:]
+        return x
+
+    def skip(self, block: np.ndarray) -> None:
+        """A block the GPU had no time for (server backlog): no output for it, but it still goes into the context so the
+        next converted block follows on from the real speech, and that block fades in from silence instead of being
+        crossfaded with audio from before the gap."""
+        x = self._push(block)
+        self.quiet_blocks = self.quiet_blocks + 1 if float(x.abs().max()) < self.e.silence_amp else 0
+        self.sola_buffer.zero_()
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        """block_frame float32 samples at engine.sr in -> block_frame converted samples out."""
+        e = self.e
+        bf = e.block_frame
+        x = self._push(block)
 
         # No speech in the last two blocks: send silence (Seed-VC's GUI does the same with a VAD) and save the GPU.
         peak = float(x.abs().max()) if x.numel() else 0.0
@@ -214,4 +240,4 @@ class Stream:
         infer_wav[: e.sola_buffer_frame] *= e.fade_in
         infer_wav[: e.sola_buffer_frame] += self.sola_buffer * e.fade_out
         self.sola_buffer[:] = infer_wav[bf: bf + e.sola_buffer_frame]
-        return infer_wav[:bf].clamp(-1.0, 1.0).cpu().numpy()
+        return soft_limit(infer_wav[:bf]).clamp(-1.0, 1.0).cpu().numpy()
